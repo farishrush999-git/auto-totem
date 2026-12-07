@@ -1,0 +1,146 @@
+package com.example.autototem;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
+import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+
+public class AutoTotemClient implements ClientModInitializer {
+	private static final int DEFAULT_TOGGLE_KEY = InputConstants.KEY_V;
+	private static KeyMapping toggleKey;
+	private static boolean enabled = true;
+
+	private static int step = 0;
+	private static int targetSlot = -1;
+	private static int previousHotbarSlot = -1;
+	private static int cooldown = 0;
+
+	@Override
+	public void onInitializeClient() {
+		toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+				"key.autototem.toggle",
+				InputConstants.Type.KEYBOARD,
+				DEFAULT_TOGGLE_KEY,
+				KeyMapping.Category.MISC
+		));
+
+		ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
+	}
+
+	private void onClientTick(Minecraft client) {
+		LocalPlayer player = client.player;
+		if (player == null || client.gameMode == null || client.getConnection() == null) {
+			resetState();
+			return;
+		}
+
+		while (toggleKey.consumeClick()) {
+			enabled = !enabled;
+			resetState();
+			player.sendOverlayMessage(
+					Component.literal("AutoTotem: " + (enabled ? "ON" : "OFF"))
+			);
+		}
+
+		if (!enabled || client.gui.screen() != null) {
+			resetState();
+			return;
+		}
+
+		if (cooldown > 0) {
+			cooldown--;
+			return;
+		}
+
+		int containerId = player.inventoryMenu.containerId;
+
+		if (step == 10) {
+			client.getConnection().send(new ServerboundPlayerActionPacket(
+					ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND,
+					BlockPos.ZERO,
+					Direction.DOWN
+			));
+			if (previousHotbarSlot != -1) {
+				player.getInventory().setSelectedSlot(previousHotbarSlot);
+				client.getConnection().send(new ServerboundSetCarriedItemPacket(previousHotbarSlot));
+			}
+			resetState();
+			cooldown = 6;
+			return;
+		}
+
+		if (step == 1) {
+			client.gameMode.handleContainerInput(containerId, 45, 0, ContainerInput.PICKUP, player);
+			step = 2;
+			return;
+		} else if (step == 2) {
+			if (!player.inventoryMenu.getCarried().isEmpty() && targetSlot != -1) {
+				client.gameMode.handleContainerInput(containerId, targetSlot, 0, ContainerInput.PICKUP, player);
+			}
+			client.getConnection().send(new ServerboundContainerClosePacket(containerId));
+			resetState();
+			cooldown = 6;
+			return;
+		}
+
+		if (player.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) {
+			return;
+		}
+
+		for (int hotbarIndex = 0; hotbarIndex < 9; hotbarIndex++) {
+			if (player.getInventory().getItem(hotbarIndex).is(Items.TOTEM_OF_UNDYING)) {
+				int currentSlot = player.getInventory().getSelectedSlot();
+				if (hotbarIndex == currentSlot) {
+					client.getConnection().send(new ServerboundPlayerActionPacket(
+							ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND,
+							BlockPos.ZERO,
+							Direction.DOWN
+					));
+					cooldown = 6;
+				} else {
+					previousHotbarSlot = currentSlot;
+					player.getInventory().setSelectedSlot(hotbarIndex);
+					client.getConnection().send(new ServerboundSetCarriedItemPacket(hotbarIndex));
+					step = 10;
+				}
+				return;
+			}
+		}
+
+		int foundSlot = findMainInventoryTotemSlot(player);
+		if (foundSlot != -1) {
+			player.setSprinting(false);
+			targetSlot = foundSlot;
+			client.gameMode.handleContainerInput(containerId, targetSlot, 0, ContainerInput.PICKUP, player);
+			step = 1;
+		}
+	}
+
+	private void resetState() {
+		step = 0;
+		targetSlot = -1;
+		previousHotbarSlot = -1;
+	}
+
+	private int findMainInventoryTotemSlot(LocalPlayer player) {
+		for (int slot = 9; slot < 36; slot++) {
+			ItemStack stack = player.inventoryMenu.getSlot(slot).getItem();
+			if (stack.is(Items.TOTEM_OF_UNDYING)) {
+				return slot;
+			}
+		}
+		return -1;
+	}
+}
